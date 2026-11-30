@@ -99,19 +99,19 @@ static void pum_compute_size(void)
   pum_extra_width = 0;
   for (int i = 0; i < pum_size; i++) {
     if (pum_array[i].pum_text != NULL) {
-      int w = vim_strsize(pum_array[i].pum_text);
+      int w = mb_string2cells(pum_array[i].pum_text);
       if (pum_base_width < w) {
         pum_base_width = w;
       }
     }
     if (pum_array[i].pum_kind != NULL) {
-      int w = vim_strsize(pum_array[i].pum_kind) + 1;
+      int w = mb_string2cells(pum_array[i].pum_kind) + 1;
       if (pum_kind_width < w) {
         pum_kind_width = w;
       }
     }
     if (pum_array[i].pum_extra != NULL) {
-      int w = vim_strsize(pum_array[i].pum_extra) + 1;
+      int w = mb_string2cells(pum_array[i].pum_extra) + 1;
       if (pum_extra_width < w) {
         pum_extra_width = w;
       }
@@ -453,7 +453,7 @@ static int *pum_compute_text_attrs(char *text, hlf_T hlf, int user_hlattr)
     return NULL;
   }
 
-  int *attrs = xmalloc(sizeof(int) * (size_t)vim_strsize(text));
+  int *attrs = xmalloc(sizeof(int) * (size_t)mb_string2cells(text));
   bool in_fuzzy = (State & MODE_CMDLINE) ? cmdline_compl_is_fuzzy()
                                          : (get_cot_flags() & kOptCotFlagFuzzy) != 0;
   size_t leader_len = strlen(leader);
@@ -779,7 +779,7 @@ void pum_redraw(void)
           if (pum_rl) {
             char *rt = reverse_text(st);
             char *rt_start = rt;
-            int cells = (int)mb_string2cells(rt);
+            int cells = mb_string2cells(rt);
             int pad = next_isempty ? 0 : 2;
             if (width_limit - totwidth < cells + pad) {
               need_fcs_trunc = true;
@@ -810,7 +810,7 @@ void pum_redraw(void)
             xfree(st);
             grid_col -= width;
           } else {
-            int cells = (int)mb_string2cells(st);
+            int cells = mb_string2cells(st);
             int pad = next_isempty ? 0 : 2;
             if (width_limit - totwidth < cells + pad) {
               need_fcs_trunc = true;
@@ -936,7 +936,6 @@ static void pum_preview_set_text(win_T *win, char *info, linenr_T *lnum, int *ma
 {
   Error err = ERROR_INIT;
   Arena arena = ARENA_EMPTY;
-  Array replacement = ARRAY_DICT_INIT;
   buf_T *buf = win->w_buffer;
   buf->b_p_ma = true;
 
@@ -956,7 +955,6 @@ static void pum_preview_set_text(win_T *win, char *info, linenr_T *lnum, int *ma
     int line_width = win_linetabsize(win, 0, curr, MAXCOL);
     win->w_p_wrap = save_wrap;
     *max_width = MAX(*max_width, line_width);
-    ADD(replacement, STRING_OBJ(cstr_to_string(curr)));
     (*lnum)++;
 
     if (next) {
@@ -966,14 +964,13 @@ static void pum_preview_set_text(win_T *win, char *info, linenr_T *lnum, int *ma
 
   int original_textlock = textlock;
   textlock = 0;
-  nvim_buf_set_lines(0, buf->handle, 0, -1, false, replacement, &arena, &err);
+  nvim_buf_set_lines(0, buf->handle, 0, -1, false, STRING_OBJ(cstr_as_string(info)), &arena, &err);
   textlock = original_textlock;
   if (ERROR_SET(&err)) {
     emsg(err.msg);
     api_clear_error(&err);
   }
   arena_mem_free(arena_finish(&arena));
-  api_free_array(replacement);
   buf->b_p_ma = false;
 }
 

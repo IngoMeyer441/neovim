@@ -1300,7 +1300,7 @@ void u_write_undo(const char *const name, const bool forceit, buf_T *const buf, 
   }
 
   // Undo must be synced.
-  u_sync(true);
+  u_sync(curbuf, true);
 
   // Write the header.
   bufinfo_T bi = {
@@ -1407,12 +1407,10 @@ static int uhp_table_find(u_header_T **uhp_table, int num_head, int seq)
   return -1;
 }
 
-/// Return true if the "num_head" headers in "uhp_table" form a tree that
-/// u_blockfree() can free: from "oldhead" every header is reached exactly once
-/// through uh_prev or uh_alt_next, and the uh_alt_next and uh_alt_prev links
-/// match.
-static bool undo_tree_valid(u_header_T **uhp_table, int num_head, u_header_T *oldhead,
-                            u_header_T *newhead)
+/// Checks that `num_head` headers form the tree that u_blockfree() frees and undo/redo relinks
+/// (see u_check_tree()): from `oldhead` every header is reached exactly once through uh_prev or
+/// uh_alt_next, and its uh_next and uh_alt_prev link back.
+static bool undo_tree_valid(int num_head, u_header_T *oldhead, u_header_T *newhead)
 {
   if (oldhead == NULL || newhead == NULL
       || oldhead->uh_next.ptr != NULL
@@ -1422,41 +1420,35 @@ static bool undo_tree_valid(u_header_T **uhp_table, int num_head, u_header_T *ol
   }
 
   u_header_T **stack = xmalloc(sizeof(u_header_T *) * (size_t)num_head);
+  int mark = ++lastmark;
   int sp = 0;
   int count = 0;
   bool ok = true;
 
-  // uh_walk is zero for all headers, use it to mark visited headers.
-  oldhead->uh_walk = 1;
+  oldhead->uh_walk = mark;
   stack[sp++] = oldhead;
   while (ok && sp > 0) {
     u_header_T *uhp = stack[--sp];
     count++;
-    if ((uhp->uh_alt_next.ptr != NULL
-         && uhp->uh_alt_next.ptr->uh_alt_prev.ptr != uhp)
-        || (uhp->uh_alt_prev.ptr != NULL
-            && uhp->uh_alt_prev.ptr->uh_alt_next.ptr != uhp)) {
-      ok = false;
-    }
-
+    // Child and alternate, with their expected back-links.
     u_header_T *next[2] = { uhp->uh_prev.ptr, uhp->uh_alt_next.ptr };
+    u_header_T *exp_uh_next[2] = { uhp, uhp->uh_next.ptr };
+    u_header_T *exp_uh_alt_prev[2] = { NULL, uhp };
     for (int i = 0; ok && i < 2; i++) {
       if (next[i] == NULL) {
         continue;
       }
-      if (next[i]->uh_walk != 0) {
-        ok = false;  // reached twice
+      if (next[i]->uh_walk == mark  // Reached twice.
+          || next[i]->uh_next.ptr != exp_uh_next[i]
+          || next[i]->uh_alt_prev.ptr != exp_uh_alt_prev[i]) {
+        ok = false;
       } else {
-        next[i]->uh_walk = 1;
+        next[i]->uh_walk = mark;
         stack[sp++] = next[i];
       }
     }
   }
   xfree(stack);
-
-  for (int i = 0; i < num_head; i++) {
-    uhp_table[i]->uh_walk = 0;
-  }
 
   return ok && count == num_head;
 }
@@ -1643,15 +1635,6 @@ void u_read_undo(char *name, const uint8_t *hash, const char *orig_name FUNC_ATT
     goto error;
   }
 
-#ifdef U_DEBUG
-  size_t amount = (size_t)num_head * sizeof(int) + 1;
-  int *uhp_table_used = xmalloc(amount);
-  memset(uhp_table_used, 0, amount);
-# define SET_FLAG(j) ++uhp_table_used[j]
-#else
-# define SET_FLAG(j)
-#endif
-
   // We have put all of the headers into a table.  Each header stores the
   // sequence numbers of the headers it links to; resolve those into
   // pointers.  Every entry is non-NULL: a header that failed to
@@ -1677,39 +1660,33 @@ void u_read_undo(char *name, const uint8_t *hash, const char *orig_name FUNC_ATT
     int fidx = uhp_table_find(uhp_table, num_head, (link).seq); \
     if (fidx >= 0 && fidx != (hidx)) { \
       (link).ptr = uhp_table[fidx]; \
-      SET_FLAG(fidx); \
     } else { \
       (link).ptr = NULL; \
     } \
   } while (0)
 
-  int old_idx = -1;
-  int new_idx = -1;
-  int cur_idx = -1;
+  u_header_T *oldhead = NULL;
+  u_header_T *newhead = NULL;
+  u_header_T *curhead = NULL;
   for (int i = 0; i < num_head; i++) {
     u_header_T *uhp = uhp_table[i];
     SWIZZLE_SEQ(uhp->uh_next, i);
     SWIZZLE_SEQ(uhp->uh_prev, i);
     SWIZZLE_SEQ(uhp->uh_alt_next, i);
     SWIZZLE_SEQ(uhp->uh_alt_prev, i);
-    if (old_header_seq > 0 && old_idx < 0 && uhp->uh_seq == old_header_seq) {
-      old_idx = i;
-      SET_FLAG(i);
+    if (old_header_seq > 0 && oldhead == NULL && uhp->uh_seq == old_header_seq) {
+      oldhead = uhp;
     }
-    if (new_header_seq > 0 && new_idx < 0 && uhp->uh_seq == new_header_seq) {
-      new_idx = i;
-      SET_FLAG(i);
+    if (new_header_seq > 0 && newhead == NULL && uhp->uh_seq == new_header_seq) {
+      newhead = uhp;
     }
-    if (cur_header_seq > 0 && cur_idx < 0 && uhp->uh_seq == cur_header_seq) {
-      cur_idx = i;
-      SET_FLAG(i);
+    if (cur_header_seq > 0 && curhead == NULL && uhp->uh_seq == cur_header_seq) {
+      curhead = uhp;
     }
   }
 #undef SWIZZLE_SEQ
 
-  if (num_head > 0 && !undo_tree_valid(uhp_table, num_head,
-                                       old_idx < 0 ? NULL : uhp_table[old_idx],
-                                       new_idx < 0 ? NULL : uhp_table[new_idx])) {
+  if (num_head > 0 && !undo_tree_valid(num_head, oldhead, newhead)) {
     corruption_error("header links", file_name);
     goto error;
   }
@@ -1717,9 +1694,9 @@ void u_read_undo(char *name, const uint8_t *hash, const char *orig_name FUNC_ATT
   // Now that we have read the undo info successfully, free the current undo
   // info and use the info from the file.
   u_blockfree(curbuf);
-  curbuf->b_u_oldhead = old_idx < 0 ? NULL : uhp_table[old_idx];
-  curbuf->b_u_newhead = new_idx < 0 ? NULL : uhp_table[new_idx];
-  curbuf->b_u_curhead = cur_idx < 0 ? NULL : uhp_table[cur_idx];
+  curbuf->b_u_oldhead = oldhead;
+  curbuf->b_u_newhead = newhead;
+  curbuf->b_u_curhead = curhead;
   curbuf->b_u_line_ptr = line_ptr;
   curbuf->b_u_line_lnum = line_lnum;
   curbuf->b_u_line_colnr = line_colnr;
@@ -1734,12 +1711,6 @@ void u_read_undo(char *name, const uint8_t *hash, const char *orig_name FUNC_ATT
   xfree(uhp_table);
 
 #ifdef U_DEBUG
-  for (int i = 0; i < num_head; i++) {
-    if (uhp_table_used[i] == 0) {
-      semsg("uhp_table entry %" PRId64 " not used, leaking memory", (int64_t)i);
-    }
-  }
-  xfree(uhp_table_used);
   u_check(true);
 #endif
 
@@ -1758,9 +1729,6 @@ error:
     }
     xfree(uhp_table);
   }
-#ifdef U_DEBUG
-  xfree(uhp_table_used);
-#endif
 
 theend:
   if (fp != NULL) {
@@ -1894,7 +1862,7 @@ void u_undo(int count)
   // original vi. If this happens twice in one macro the result will not
   // be compatible.
   if (!curbuf->b_u_synced) {
-    u_sync(true);
+    u_sync(curbuf, true);
     count = 1;
   }
 
@@ -1924,7 +1892,7 @@ void u_redo(int count)
 bool u_undo_and_forget(int count, bool do_buf_event)
 {
   if (curbuf->b_u_synced == false) {
-    u_sync(true);
+    u_sync(curbuf, true);
     count = 1;
   }
   undo_undoes = true;
@@ -2030,7 +1998,7 @@ void undo_time(int step, bool sec, bool file, bool absolute)
 
   // First make sure the current undoable change is synced.
   if (!curbuf->b_u_synced) {
-    u_sync(true);
+    u_sync(curbuf, true);
   }
 
   u_newcount = 0;
@@ -2762,21 +2730,21 @@ void undo_fmt_time(char *buf, size_t buflen, time_t tt)
   }
 }
 
-/// u_sync: stop adding to the current entry list
+/// Stop adding to the current entry list of `buf`.
 ///
-/// @param force  if true, also sync when no_u_sync is set.
-void u_sync(bool force)
+/// @param force  If true, also syncs even when `no_u_sync` is set.
+void u_sync(buf_T *buf, bool force)
 {
   // Skip it when already synced or syncing is disabled.
-  if (curbuf->b_u_synced || (!force && no_u_sync > 0)) {
+  if (buf->b_u_synced || (!force && no_u_sync > 0)) {
     return;
   }
 
-  if (get_undolevel(curbuf) < 0) {
-    curbuf->b_u_synced = true;  // no entries, nothing to do
+  if (get_undolevel(buf) < 0) {
+    buf->b_u_synced = true;  // no entries, nothing to do
   } else {
-    u_getbot(curbuf);  // compute ue_bot of previous u_save
-    curbuf->b_u_curhead = NULL;
+    u_getbot(buf);  // compute ue_bot of previous u_save
+    buf->b_u_curhead = NULL;
   }
 }
 
@@ -3475,7 +3443,7 @@ void u_rollback(UndoCheckpoint *uc, buf_T *buf)
     ctx_switch(&cs, NULL, NULL, buf, 0);
     // Ensure all the entries will be undone
     if (curbuf->b_u_synced == false) {
-      u_sync(true);
+      u_sync(curbuf, true);
     }
     // Undo invisibly. This also moves the cursor!
     int const save_ma = buf->b_p_ma;

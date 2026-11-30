@@ -268,6 +268,42 @@ describe('API', function()
           { output = true }
         )
       )
+
+      -- nvim_exec2 script items have no name; :scriptnames/expand('<script>') shouldn't crash.
+      local anon_sid = api
+        .nvim_exec2(
+          [[
+          let s:x = 1
+          echo expand('<SID>')
+        ]],
+          { output = true }
+        ).output
+        :match('<SNR>(%d+)_')
+      eq('Vim(scriptnames):E474: Invalid argument', pcall_err(command, anon_sid .. 'scriptnames'))
+
+      matches(
+        'E1274:',
+        pcall_err(
+          api.nvim_exec2,
+          [[
+          func s:Foo()
+            verbose call expand('<script>')
+          endfunc
+          call s:Foo()
+        ]]
+        )
+      )
+      matches(
+        'E1274:',
+        pcall_err(
+          api.nvim_exec2,
+          [[
+          let s:a = 1
+          autocmd User foo verbose call expand('<script>')
+          doautocmd User foo
+        ]]
+        )
+      )
     end)
 
     it('non-ASCII input', function()
@@ -1561,10 +1597,17 @@ describe('API', function()
   describe('nvim_put', function()
     it('validation', function()
       eq(
-        "Invalid 'line': expected String, got Integer",
+        "Invalid 'lines' item: expected String, got Integer",
         pcall_err(request, 'nvim_put', { 42 }, 'l', false, false)
       )
+      eq(
+        "Invalid 'lines': expected String or Array, got Integer",
+        pcall_err(request, 'nvim_put', 42, 'l', false, false)
+      )
       eq("Invalid 'type': 'x'", pcall_err(request, 'nvim_put', { 'foo' }, 'x', false, false))
+      -- BACKCOMPAT: NL in an item is not rejected, it becomes NUL. |NL-used-for-Nul|
+      request('nvim_put', { 'a\nb' }, 'c', false, false)
+      eq({ 'a\0b' }, api.nvim_buf_get_lines(0, 0, -1, true))
     end)
     it("fails if 'nomodifiable'", function()
       command('set nomodifiable')
@@ -1674,6 +1717,28 @@ describe('API', function()
         line 2
         line 3]])
       eq({ 0, 3, 6, 0 }, fn.getpos('.'))
+      command('%delete _')
+      -- String: linewise (final NL)
+      api.nvim_put('line 1\nline 2\n', '', true, true)
+      expect([[
+
+        line 1
+        line 2]])
+      eq({ 0, 3, 1, 0 }, fn.getpos('.'))
+      command('%delete _')
+      -- String: charwise (no final NL), may contain NUL
+      api.nvim_put('line\0 1\nline 2', '', true, true)
+      eq({ 'line\0 1', 'line 2' }, api.nvim_buf_get_lines(0, 0, -1, true))
+      eq({ 0, 2, 6, 0 }, fn.getpos('.'))
+      api.nvim_put('', '', true, true) -- No-op.
+      eq({ 'line\0 1', 'line 2' }, api.nvim_buf_get_lines(0, 0, -1, true))
+      command('%delete _')
+      -- String, linewise/blockwise: a final NL ends the last line, like setreg().
+      api.nvim_put('a\nb\n', 'l', true, false)
+      eq({ '', 'a', 'b' }, api.nvim_buf_get_lines(0, 0, -1, true))
+      api.nvim_win_set_cursor(0, { 2, 0 })
+      api.nvim_put('x\ny\n', 'b', false, false)
+      eq({ '', 'xa', 'yb' }, api.nvim_buf_get_lines(0, 0, -1, true))
     end)
 
     it('allows block width', function()
@@ -1725,6 +1790,20 @@ describe('API', function()
 
     it('cannot handle NULs', function()
       eq(0, api.nvim_strwidth('\0abc'))
+    end)
+
+    it('handles unprintable ASCII chars', function()
+      eq(2, api.nvim_strwidth('\1'))
+      eq(2, api.nvim_strwidth('\t'))
+      eq(2, api.nvim_strwidth('\n')) -- escaped, not causing a reset
+      eq(2, api.nvim_strwidth('\r'))
+      eq(2, api.nvim_strwidth('\127'))
+    end)
+
+    it('handles invalid bytes', function()
+      eq(4, api.nvim_strwidth('\255'))
+      eq(4, api.nvim_strwidth('\194'))
+      eq(4, api.nvim_strwidth('\128'))
     end)
 
     it('can handle emoji with variant selectors and ZWJ', function()

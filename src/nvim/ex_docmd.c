@@ -5650,7 +5650,7 @@ void free_findfunc_option(void)
 
 /// Mark the global 'findfunc' callback with "copyID" so that it is not
 /// garbage collected.
-bool set_ref_in_findfunc(int copyID)
+bool set_ref_in_findfunc(int64_t copyID)
 {
   return set_ref_in_callback(&p_ffu, copyID, NULL, NULL);
 }
@@ -5918,10 +5918,10 @@ static void ex_detach(exarg_T *eap)
 /// Connects the current UI to a different server
 ///
 /// ":connect" shows a menu of discovered servers.
-/// ":connect <addr>" detaches the UI and connects to <addr>, then stops the current server.
+/// ":connect <addr>" detaches the UI and connects to <addr>, then may stop the current server.
 /// ":connect ssh://<uri>" bootstraps a remote Nvim over SSH, then connects.
 ///
-/// Fails if this is the last UI and ":qall" would fail (e.g. unsaved changes).
+/// Fails if the last UI is not detachable and ":qall" would fail (e.g. unsaved changes).
 static void ex_connect(exarg_T *eap)
 {
   char *addr = eap->arg;
@@ -5940,8 +5940,9 @@ static void ex_connect(exarg_T *eap)
     emsg(_(e_noui));
     return;
   }
-  // Abort if this is the last UI and a buffer has unsaved changes.
-  if (ui_active() == 1 && check_changed_any(false, false)) {
+  Channel *chan = find_channel(current_ui);
+  // Abort if the last UI is not detachable and a buffer has unsaved changes.
+  if (ui_active() == 1 && chan && !chan->detach && check_changed_any(false, false)) {
     return;
   }
 
@@ -5976,7 +5977,7 @@ static void ex_connect(exarg_T *eap)
     }
 
     // remote-ssh: UI reconnects through same tunnel, relinked to `addr` (vim.net._ssh.relink()).
-    Channel *chan = find_channel(current_ui);
+    chan = find_channel(current_ui);
     if (!is_tcp && chan && chan->addr) {
       typval_T argvars[] = { { .v_type = VAR_STRING, .vval.v_string = chan->addr },
                              { .v_type = VAR_STRING, .vval.v_string = addr },
@@ -5993,7 +5994,8 @@ static void ex_connect(exarg_T *eap)
     }
   }
 
-  bool stop_server = !is_ssh && ui_active() == 1;
+  chan = find_channel(current_ui);
+  bool stop_server = !is_ssh && ui_active() == 1 && chan && !chan->detach;
 
   Error err = ERROR_INIT;
   remote_ui_connect(current_ui, addr, &err);
@@ -6007,7 +6009,9 @@ static void ex_connect(exarg_T *eap)
   }
 
   ex_detach(NULL);
-  if (stop_server) {
+  // `stop_server` was decided before connecting; socket_alive() and relink() ran the event loop
+  // meanwhile, so re-check unsaved changes before getout().
+  if (stop_server && !check_changed_any(false, false)) {
     exiting = true;
     getout(0);
   }
@@ -6758,6 +6762,10 @@ static void ex_copymove(exarg_T *eap)
     return;
   }
   get_flags(eap);
+  if (*eap->arg) {
+    semsg(_(e_trailing_arg), eap->arg);
+    return;
+  }
 
   // move or copy lines from 'eap->line1'-'eap->line2' to below line 'n'
   if (n == MAXLNUM || n < 0 || n > curbuf->b_ml.ml_line_count) {
@@ -7041,6 +7049,9 @@ static void ex_redraw(exarg_T *eap)
   } else if (Visual.active) {
     redraw_curbuf_later(UPD_INVERTED);
   }
+  if (State != MODE_HITRETURN) {
+    need_wait_return = false;  // No need to wait after an intentional redraw.
+  }
   const bool redrawn = update_screen() == OK;
   if (need_maketitle) {
     maketitle();
@@ -7052,9 +7063,6 @@ static void ex_redraw(exarg_T *eap)
     // Reset msg_didout, so that a message that's there is overwritten.
     msg_didout = false;
     msg_col = 0;
-
-    // No need to wait after an intentional redraw.
-    need_wait_return = false;
   }
 
   ui_flush();

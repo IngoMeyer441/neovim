@@ -178,7 +178,7 @@ end
 --- @param text string
 function Tabstop:set_text(text)
   local range = self:get_range()
-  vim.api.nvim_buf_set_text(self.bufnr, range[1], range[2], range[3], range[4], text_to_lines(text))
+  vim.api.nvim_buf_set_text(self.bufnr, range[1], range[2], range[3], range[4], text)
 end
 
 ---@alias (private) vim.snippet.TabStopGravity
@@ -669,11 +669,12 @@ function M.jump(direction)
   -- The cursor is not on a tabstop so exit the session.
   if dest.index == 0 then
     M.stop()
-    return
   end
 
   -- Restore the autocommands.
-  setup_autocmds(M._session.bufnr)
+  if M._session then
+    setup_autocmds(M._session.bufnr)
+  end
 end
 
 --- @class vim.snippet.ActiveFilter

@@ -133,7 +133,6 @@ typedef enum {
 
 #include "drawscreen.c.generated.h"
 
-static bool redraw_popupmenu = false;
 static bool msg_grid_invalid = false;
 static bool resizing_autocmd = false;
 static bool conceal_cursor_used = false;
@@ -285,7 +284,6 @@ void screenclear(void)
   cmdline_was_last_drawn = false;
   redraw_cmdline = true;
   redraw_tabline = true;
-  redraw_popupmenu = true;
   pum_invalidate();
   FOR_ALL_WINDOWS_IN_TAB(wp, curtab) {
     if (wp->w_floating) {
@@ -337,9 +335,13 @@ void screen_resize(int width, int height)
 
   resizing_screen = true;
 
+  // Limit Rows and Columns to avoid an overflow in Rows * Columns.
+  // need room for one window and command line
+  height = MIN(MAX(height, min_rows_for_all_tabpages()), 1000);
+  width = MIN(MAX(MAX(width, MIN_COLUMNS), min_cols_for_all_tabpages()), 10000);
   Rows = height;
   Columns = width;
-  check_screensize();
+
   if (!ui_has(kUIMessages)) {
     // clamp 'cmdheight'
     int max_p_ch = Rows - min_rows(curtab) + 1;
@@ -358,8 +360,7 @@ void screen_resize(int width, int height)
       }
     }
   }
-  height = Rows;
-  width = Columns;
+
   p_lines = Rows;
   p_columns = Columns;
 
@@ -430,7 +431,6 @@ void screen_resize(int width, int height)
         do_check_scrollbind(true);
       }
       if (State & MODE_CMDLINE) {
-        redraw_popupmenu = false;
         update_screen();
         redrawcmdline();
         if (pum_drawn()) {
@@ -439,10 +439,8 @@ void screen_resize(int width, int height)
       } else {
         update_topline(curwin);
         if (pum_drawn()) {
-          // TODO(bfredl): ins_compl_show_pum wants to redraw the screen first.
-          // For now make sure the nested update_screen() won't redraw the
-          // pum at the old position. Try to untangle this later.
-          redraw_popupmenu = false;
+          // TODO(bfredl): ins_compl_show_pum wants to update_screen first, which can redraw the pum
+          // at the old position. Try to untangle this later.
           ins_compl_show_pum();
         }
         update_screen();
@@ -457,16 +455,6 @@ void screen_resize(int width, int height)
     }
   }
   resizing_screen = false;
-}
-
-/// Check if the new Nvim application "screen" dimensions are valid.
-/// Correct it if it's too small or way too big.
-void check_screensize(void)
-{
-  // Limit Rows and Columns to avoid an overflow in Rows * Columns.
-  // need room for one window and command line
-  Rows = MIN(MAX(Rows, min_rows_for_all_tabpages()), 1000);
-  Columns = MIN(MAX(MAX(Columns, MIN_COLUMNS), min_cols_for_all_tabpages()), 10000);
 }
 
 /// Return true if redrawing should currently be done.
@@ -505,9 +493,10 @@ int update_screen(void)
   }
 
   // Postpone redrawing when it's not needed and when called recursively.
-  // Also at hit-enter prompt: redrawing (by an event) would clear the messages.
+  // Also at hit-enter prompt (or deferred prompt): redrawing would clear the messages.
   if (!redrawing() || updating_screen || cmdline_number_prompt()
-      || State == MODE_HITRETURN || State == MODE_SETWSIZE) {
+      || State == MODE_HITRETURN || State == MODE_SETWSIZE
+      || (msg_scrolled && need_wait_return && no_wait_return && ui_active())) {
     return FAIL;
   }
 
@@ -999,13 +988,13 @@ int showmode(void)
           length = (Rows - msg_row) * Columns - 3;
         }
         if (edit_submode_extra != NULL) {
-          length -= vim_strsize(edit_submode_extra);
+          length -= mb_string2cells(edit_submode_extra);
         }
         if (length > 0) {
           if (edit_submode_pre != NULL) {
-            length -= vim_strsize(edit_submode_pre);
+            length -= mb_string2cells(edit_submode_pre);
           }
-          if (length - vim_strsize(edit_submode) > 0) {
+          if (length - mb_string2cells(edit_submode) > 0) {
             if (edit_submode_pre != NULL) {
               msg_puts_hl(edit_submode_pre, hl_id, false);
             }
@@ -1083,6 +1072,9 @@ int showmode(void)
     if (reg_recording != 0
         && edit_submode == NULL             // otherwise it gets too long
         ) {
+      if (do_mode) {
+        msg_puts_hl(" ", hl_id, false);
+      }
       recording_mode(hl_id);
       need_clear = true;
     }
@@ -1420,6 +1412,14 @@ static void draw_sep_connectors_win(win_T *wp)
   }
 }
 
+/// Resets per-redraw decoration and search-highlight state of `wp`.
+static void win_redr_init(win_T *wp)
+{
+  decor_redraw_reset(wp, &decor_state);
+  decor_providers_invoke_win(wp);
+  init_search_hl(wp, &screen_search_hl);
+}
+
 /// Update a single window.
 ///
 /// This may cause the windows below it also to be redrawn (when clearing the
@@ -1517,9 +1517,7 @@ static void win_update(win_T *wp)
 
   win_extmark_arr.size = 0;
 
-  decor_redraw_reset(wp, &decor_state);
-
-  decor_providers_invoke_win(wp);
+  win_redr_init(wp);
 
   if (buf->terminal && terminal_suspended(buf->terminal)) {
     static VirtTextChunk chunk = { .text = "[Process suspended]", .hl_id = -1 };
@@ -1543,8 +1541,6 @@ static void win_update(win_T *wp)
   // Validate w_virtcol here as it can change the redraw type.
   validate_virtcol(wp);
   type = wp->w_redr_type;
-
-  init_search_hl(wp, &screen_search_hl);
 
   // Make sure skipcol is valid, it depends on various options, the window width and the topline's
   // displayed size (e.g. after a conceal mark or 'conceallevel' change).
@@ -2388,8 +2384,7 @@ redr_statuscol:
       lnum = wp->w_topline;
       wp->w_lines_valid = 0;
       wp->w_valid &= ~VALID_WCOL;
-      decor_redraw_reset(wp, &decor_state);
-      decor_providers_invoke_win(wp);
+      win_redr_init(wp);
       continue;
     }
 

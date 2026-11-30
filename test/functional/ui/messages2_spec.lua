@@ -164,6 +164,8 @@ describe('messages2', function()
       foo{6: [+1]}                           1,1            All|
     ]])
     -- Don't enter the pager in insert mode.
+    -- Also checks that "messagesopt=pager:…" is normalized to the keytrans() form.
+    command('set messagesopt+=pager:<cr>')
     command('tabonly | call nvim_echo([["foo\n"]]->repeat(&lines), 1, {}) | startinsert')
     screen:expect([[
       ^x                                                    |
@@ -190,8 +192,6 @@ describe('messages2', function()
       foo{6: [+9]}                                             |
     ]])
     -- Do enter the pager in normal mode (with keybinding setup).
-    -- Also checks that "messagesopt=pager:…" is normalized to the keytrans() form.
-    command('set messagesopt+=pager:<cr>')
     command('nmap <Esc> <Cmd>fclose<CR>')
     feed('<CR>')
     screen:expect([[
@@ -298,6 +298,66 @@ describe('messages2', function()
       foo                                                  |
       {3:[Pager]                            1,1            Top}|
       {16::}{15:messages}                                            |
+    ]])
+  end)
+
+  it('pager placement with cmdwin', function()
+    command('set showtabline=0 | for _ in range(20) | echom "foo" | endfor')
+    exec_lua([[require('vim._core.cmdwin').open(':')]])
+    -- cmdwin in another tabpage does not affect the pager (height, typed command routing).
+    command('tabnew | messages')
+    screen:expect([[
+      ^foo                                                  |
+      foo                                                  |*12
+      foo(19)                                              |
+    ]])
+    feed(':echo "bar"<CR>')
+    screen:expect([[
+      foo                                                  |*12
+      ^bar                                                  |
+      {16::}{15:echo} {26:"bar"}                                          |
+    ]])
+    -- pager height is updated after a resize.
+    screen:try_resize(53, 16)
+    screen:expect([[
+      ^foo                                                  |
+      foo                                                  |*14
+      {16::}{15:echo} {26:"bar"}                                          |
+    ]])
+    screen:try_resize(53, 14)
+    -- From the cmdwin tabpage, an (unfocused) pager is shown above the cmdwin again. Also when
+    -- OptionSet fires for a window on another tabpage.
+    feed('q')
+    command('lua require("vim._core.ui2").enable({ msg = { targets = "pager" } })')
+    command('echo "baz" | tabprev')
+    screen:expect([[
+      foo                                                  |*5
+      {1::}^                                                    |
+      {1:~                                                    }|*6
+      {3:[Command Line]                                       }|
+      {16::}{15:echo} {26:"bar"}                                          |
+    ]])
+    exec_lua(function()
+      vim.wo[vim.api.nvim_tabpage_get_win(vim.api.nvim_list_tabpages()[2])].fillchars = 'eob: '
+    end)
+    screen:expect_unchanged()
+    -- Not above a cmdwin that is not at the bottom.
+    command('wincmd K | messages')
+    screen:expect([[
+      ^foo                                                  |
+      foo                                                  |*12
+      {16::}{15:echo} {26:"bar"}                                          |
+    ]])
+    -- Above the remaining cmdwin window after closing the original one.
+    feed('q')
+    command('wincmd J | split | wincmd j | close | messages')
+    screen:expect([[
+      ^foo                                                  |
+      foo                                                  |*5
+      {1::}                                                    |
+      {1:~                                                    }|*5
+      {2:[Command Line]                                       }|
+      {16::}{15:echo} {26:"bar"}                                          |
     ]])
   end)
 
@@ -452,6 +512,22 @@ describe('messages2', function()
       ^                                                     |
       {1:~                                                    }|*12
       hello                                                |
+    ]])
+    -- Prompt is visible from command entered below expanded message. #42116
+    feed(':call confirm("Ok?")')
+    screen:expect([[
+                                                           |
+      {1:~                                                    }|*11
+      hello                                                |
+      {16::}{15:call} {25:confirm}{16:(}{26:"Ok?"}{16:)}^                                 |
+    ]])
+    feed('<CR>')
+    screen:expect([[
+                                                           |
+      {1:~                                                    }|*10
+      hello                                                |
+      {6:Ok?}                                                  |
+      {6:[O]k: }^                                               |
     ]])
   end)
 
@@ -684,6 +760,51 @@ describe('messages2', function()
       {1:~                                                    }|*12
       {16::}{15:let} {25:g:x} {15:=} {26:1}                                         |
     ]])
+  end)
+
+  it('pager key in Insert/Replace/Terminal mode', function()
+    command('set messagesopt+=pager:<CR>')
+    local function expand_feed(keys)
+      api.nvim_echo({ { ('foo\n'):rep(14) } }, true, {})
+      feed(keys)
+    end
+    local function eq_state(mode, ft)
+      t.retry(nil, 1000, function()
+        t.eq({ mode, ft }, { api.nvim_get_mode().mode, n.eval('&ft') })
+      end)
+    end
+    exec_lua(function()
+      _G.input = ''
+      vim.api.nvim_open_term(0, {
+        on_input = function(_, _, _, data)
+          _G.input = _G.input .. data
+        end,
+      })
+    end)
+    -- Terminal mode: the key goes to the job; a click enters the pager, without <Esc> to the job.
+    command('startinsert')
+    expand_feed('<CR>')
+    eq_state('t', '')
+    expand_feed('<LeftMouse><0,13>')
+    eq_state('n', 'pager')
+    t.eq('\r', exec_lua('return _G.input'))
+    -- Terminal-Normal mode: enters the pager.
+    command('wincmd p')
+    expand_feed('<CR>')
+    eq_state('n', 'pager')
+    -- CTRL-O from Insert mode: the key is the command. "g<" enters the pager in Normal mode.
+    command('wincmd p | enew | call setline(1, ["a", "b"]) | startinsert')
+    feed('<C-O>')
+    expand_feed('<CR>')
+    eq_state('i', '')
+    t.eq(2, n.fn.line('.'))
+    feed('<C-O>g<lt>')
+    eq_state('n', 'pager')
+    -- Replace mode: the key is inserted.
+    command('wincmd p | startreplace')
+    expand_feed('<CR>')
+    eq_state('R', '')
+    t.eq(3, n.fn.line('$'))
   end)
 
   it('paging prompt dialog #35191', function()
@@ -1215,7 +1336,8 @@ describe('messages2', function()
       targets['nvim%.bufwrite'] = 'msg' -- Matches the message ID, not the kind.
       require('vim._core.ui2').enable({ msg = { targets = targets } })
       print('foo') -- "lua_print" kind goes to cmd
-      vim.cmd.echo('"bar"') -- "echo" kind goes to msg
+      -- "echo" kind goes to msg ("lua_print" does not match mid-ID #42910)
+      vim.api.nvim_echo({ { 'bar' } }, false, { id = 'Xlua_print' })
       vim.cmd.highlight('VisualNC') -- "list_cmd" kind goes to pager
     end)
     screen:expect([[

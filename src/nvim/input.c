@@ -1329,7 +1329,7 @@ void may_sync_undo(void)
 {
   if ((!(State & (MODE_INSERT | MODE_CMDLINE)) || Ins.moved != kInsNone)
       && curscript < 0) {
-    u_sync(false);
+    u_sync(curbuf, false);
   }
 }
 
@@ -2408,9 +2408,9 @@ static int handle_mapping(int *keylenp, const bool *timedout, int *mapdepth, boo
 
         // Check an entry whether it matches.
         // - Full match: mlen == keylen
-        // - Partly match: mlen == typebuf.tb_len
+        // - Partly match: tb_mlen == typebuf.tb_len
         keylen = mp->m_keylen;
-        if (mlen == keylen || (mlen == typebuf.tb_len && typebuf.tb_len < keylen)) {
+        if (mlen == keylen || (tb_mlen == typebuf.tb_len && mlen < keylen)) {
           int n;
 
           // If only script-local mappings are allowed, check if the
@@ -2424,7 +2424,7 @@ static int handle_mapping(int *keylenp, const bool *timedout, int *mapdepth, boo
           }
 
           // If one of the typed keys cannot be remapped, skip the entry.
-          for (n = mlen; --n >= 0;) {
+          for (n = tb_mlen; --n >= 0;) {
             if (*s++ & (RM_NONE|RM_ABBR)) {
               break;
             }
@@ -2433,7 +2433,7 @@ static int handle_mapping(int *keylenp, const bool *timedout, int *mapdepth, boo
             continue;
           }
 
-          if (keylen > typebuf.tb_len) {
+          if (mlen < keylen) {
             if (!*timedout && !(mp_match != NULL && mp_match->m_nowait)) {
               // break at a partly match
               keylen = KEYLEN_PART_MAP;
