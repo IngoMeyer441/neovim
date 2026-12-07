@@ -177,6 +177,19 @@ static char *readfile_progress(char *s, char *msg_id, char *status, int percent,
   return rv;
 }
 
+/// @return true if `fname` is (still) equivalent to curbuf file, eg "./f" if `b_fname` is now "f".
+static bool is_curbuf_fname(const char *fname)
+{
+  if (fname == NULL) {
+    return curbuf->b_fname == NULL;
+  }
+  // Resolve even if unchanged: after a raw chdir, a relative name is another file.
+  char *ffname = fix_fname(fname);  // Like `b_ffname`.
+  bool same = !otherfile(ffname);
+  xfree(ffname);
+  return same;
+}
+
 /// Read lines from file "fname" into the buffer after line "from".
 ///
 /// 1. We allocate blocks with try_malloc, as big as possible.
@@ -220,6 +233,7 @@ int readfile(char *fname, char *sfname, linenr_T from, linenr_T lines_to_skip,
   linenr_T lnum = from;
   char *ptr = NULL;              // pointer into read buffer
   char *buffer = NULL;           // read buffer
+  size_t buffer_size = 0;        // allocated size of "buffer"
   char *new_buffer = NULL;       // init to shut up gcc
   char *line_start = NULL;       // init to shut up gcc
   int wasempty;                         // buffer was empty before reading
@@ -303,8 +317,8 @@ int readfile(char *fname, char *sfname, linenr_T from, linenr_T lines_to_skip,
   old_b_ffname = curbuf->b_ffname;
   using_b_ffname = (fname == curbuf->b_ffname) || (sfname == curbuf->b_ffname);
   using_b_fname = (fname == curbuf->b_fname) || (sfname == curbuf->b_fname);
-  // Continue with a copy of `b_fname`. Compare by content: a CWD round trip (e.g. ctx_switch enters
-  // a :bcd dir) may reallocate `b_fname`.
+  // Continue with a copy of `b_fname`: a CWD round trip (e.g. ctx_switch enters a :bcd dir) may
+  // reallocate or re-shorten `b_fname`.
   if (curbuf->b_fname != NULL) {
     old_b_fname = xstrdup(curbuf->b_fname);
     fname = fname == curbuf->b_fname ? old_b_fname : fname;
@@ -511,8 +525,7 @@ int readfile(char *fname, char *sfname, linenr_T from, linenr_T lines_to_skip,
         if (curbuf != old_curbuf
             || (using_b_ffname
                 && (old_b_ffname != curbuf->b_ffname))
-            || (using_b_fname
-                && !strequal(old_b_fname, curbuf->b_fname))) {
+            || (using_b_fname && !is_curbuf_fname(old_b_fname))) {
           emsg(_(e_auchangedbuf));
           goto theend;
         }
@@ -584,7 +597,7 @@ int readfile(char *fname, char *sfname, linenr_T from, linenr_T lines_to_skip,
     if (!read_stdin
         && (curbuf != old_curbuf
             || (using_b_ffname && (old_b_ffname != curbuf->b_ffname))
-            || (using_b_fname && !strequal(old_b_fname, curbuf->b_fname)))) {
+            || (using_b_fname && !is_curbuf_fname(old_b_fname)))) {
       emsg(_(e_auchangedbuf));
       if (!read_buffer) {
         close(fd);
@@ -689,7 +702,7 @@ int readfile(char *fname, char *sfname, linenr_T from, linenr_T lines_to_skip,
     // (cd for example) if it invalidates fname or sfname.
     if (!read_stdin && (curbuf != old_curbuf
                         || (using_b_ffname && (old_b_ffname != curbuf->b_ffname))
-                        || (using_b_fname && !strequal(old_b_fname, curbuf->b_fname))
+                        || (using_b_fname && !is_curbuf_fname(old_b_fname))
                         || (fd = os_open(fname, O_RDONLY, 0)) < 0)) {
       no_wait_return--;
       msg_scroll = msg_save;
@@ -943,9 +956,8 @@ retry:
     // up to max_unsigned characters (and other things).
     {
       if (!skip_read) {
-        // Use buffer >= 64K.  Add linerest to double the size if the
-        // line gets very long, to avoid a lot of copying. But don't
-        // read more than 1 Mbyte at a time, so we can be interrupted.
+        // Read at least 64K plus the partial line length, but not more
+        // than 1 Mbyte at a time, so we can be interrupted.
         size = MIN(0x10000 + linerest, 0x100000);
       }
 
@@ -960,21 +972,32 @@ retry:
         *ptr = NL;  // split line by inserting a NL
         size = 1;
       } else if (!skip_read) {
-        for (; size >= 10; size /= 2) {
-          new_buffer = verbose_try_malloc((size_t)size + (size_t)linerest + 1);
-          if (new_buffer) {
+        size_t need = (size_t)size + (size_t)linerest + 1;
+        if (need > buffer_size) {
+          size_t alloc_size = MAX(need, buffer_size * 2);
+          new_buffer = try_malloc(alloc_size);
+          if (new_buffer == NULL) {
+            for (; size >= 10; size /= 2) {
+              alloc_size = (size_t)size + (size_t)linerest + 1;
+              new_buffer = verbose_try_malloc(alloc_size);
+              if (new_buffer) {
+                break;
+              }
+            }
+          }
+          if (new_buffer == NULL) {
+            error = true;
             break;
           }
+          if (linerest) {         // copy characters from the previous buffer
+            memmove(new_buffer, ptr - linerest, (size_t)linerest);
+          }
+          xfree(buffer);
+          buffer = new_buffer;
+          buffer_size = alloc_size;
+        } else if (linerest && ptr - linerest != buffer) {
+          memmove(buffer, ptr - linerest, (size_t)linerest);
         }
-        if (new_buffer == NULL) {
-          error = true;
-          break;
-        }
-        if (linerest) {         // copy characters from the previous buffer
-          memmove(new_buffer, ptr - linerest, (size_t)linerest);
-        }
-        xfree(buffer);
-        buffer = new_buffer;
         ptr = buffer + linerest;
         line_start = buffer;
 

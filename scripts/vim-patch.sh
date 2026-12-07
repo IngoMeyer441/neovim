@@ -871,7 +871,7 @@ is_na_patch() {
           diff-tree --no-commit-id -r -b -U0 \
           '-I^\s+$' \
           '-I^[-=]+$' \
-          '-I^(Functions:|GUI|Other)\s~$' \
+          '-I^(Configure Switches:|Functions:|GUI|Other)\s~$' \
           '-I^[A-Z]\s+\*\+sodium\*\s+compiled with ' \
           '-I^\|(ch|popup)_[_a-z]+\(\)\|' \
           '-I^'\''tabpanel[a-z]*'\' \
@@ -886,6 +886,7 @@ is_na_patch() {
           '-I\|52\.6\|' \
           '-I\|channel-open-[^|]+\|' \
           '-I\|comment-install\|' \
+          '-I\|font-sizes\|' \
           '-I\|os_haiku.txt\|' \
           '-I\|popup-windows\|' \
           '-I\|tabpanel\|' \
@@ -1012,6 +1013,7 @@ is_na_patch() {
           '-I\slist_T\s+\*w_popup_mask;' \
           '-I\spopclose_T\sw_popup_close;' \
           '-I\s\*?w_popup_prop_[_a-z]+;' \
+          '-I\sp_term\("t_.+\)' \
           "$patch" -- "${file}")
         if test -n "$HUNKS"; then
           HUNK_NUM_FINAL=$(echo "$HUNKS" | grep '^@@ .* @@' | sed 's/^@@ .* @@ //' | grep -cv -f "$NA_HUNKS_H")
@@ -1037,6 +1039,7 @@ is_na_patch() {
           '-I^static\s(char(|_u)|hashtab_T|int|void)\s\*?[^*]+\(.+\);$' \
           '-I^static\schar\s\*\(p_tpl_values' \
           '-I#\s*define.*ex_ni$' \
+          '-I[ (]gui\.[a-z]' \
           '-I[.>]b_p_key' \
           '-I[_.>]sc_version = ' \
           '-I[_.>]uf_script_ctx_version = ' \
@@ -1046,6 +1049,8 @@ is_na_patch() {
           '-Icrypt_get_method_nr\(.+\)' \
           '-Ie_failed_to_source_defaults' \
           '-Imsg(|_puts)\(.*".*GTK.*"\)' \
+          '-Iprops_bytes =' \
+          '-Itext_prop_[a-z]' \
           '-I\s"default link TabPanel.+",' \
           '-I\sif\s\((in|redraw)_tabpanel[[:space:])]' \
           '-I\s(in|redraw)_tabpanel =' \
